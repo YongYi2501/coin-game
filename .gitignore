@@ -1,2 +1,5 @@
 # 効果音の元ファイル (HTML に埋め込み済みのため配信には不要)
 SE/
+
+# Supabase CLI の作業用ファイル
+supabase/.temp/
