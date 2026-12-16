@@ -1,0 +1,1194 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>コイントス・ローグライク</title>
+<meta name="claude:search" content="A pixel-art coin toss roguelike game played on a vertical canvas. Toss a gold coin to land heads, use and collect cards that change the win rate and points, and choose between a life-based score attack mode and a one-strike sudden death streak mode. Retro 8-bit style with chiptune sound effects, deckbuilding, push-your-luck.">
+
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#0b0816;overflow:hidden;touch-action:none;-webkit-user-select:none;user-select:none;}
+  body{display:flex;align-items:center;justify-content:center;}
+  canvas{image-rendering:pixelated;image-rendering:crisp-edges;display:block;}
+</style>
+</head>
+<body>
+<canvas id="c" width="360" height="640"></canvas>
+<script>
+'use strict';
+/* =========================================================
+   基本セットアップ
+   ========================================================= */
+const W = 360, H = 640;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+function resize() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  const k = s >= 2 ? Math.floor(s) : s;
+  cv.style.width = Math.floor(W * k) + 'px';
+  cv.style.height = Math.floor(H * k) + 'px';
+  ctx.imageSmoothingEnabled = false;
+}
+addEventListener('resize', resize);
+resize();
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const randInt = n => Math.floor(Math.random() * n);
+const pick = arr => arr[randInt(arr.length)];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+let hs1 = LS.get('ctr_hs1', 0);   // Mode1 ハイスコア
+let hs2 = LS.get('ctr_hs2', 0);   // Mode2 最高連勝
+let muted = LS.get('ctr_mute', false);
+
+/* =========================================================
+   サウンド (Web Audio API / 8bit合成)
+   ========================================================= */
+let AC = null, master = null, noiseBuf = null;
+function initAudio() {
+  if (!AC) {
+    try {
+      AC = new (window.AudioContext || window.webkitAudioContext)();
+      master = AC.createGain(); master.gain.value = 0.5; master.connect(AC.destination);
+      noiseBuf = AC.createBuffer(1, AC.sampleRate, AC.sampleRate);
+      const d = noiseBuf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    } catch (e) { AC = null; }
+  }
+  if (AC && AC.state === 'suspended') AC.resume();
+}
+function tone(f, d, type, v, f2, delay) {
+  if (!AC || muted) return;
+  const t = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(f, t);
+  if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + d);
+  g.gain.setValueAtTime(v || 0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.0008, t + d);
+  o.connect(g); g.connect(master);
+  o.start(t); o.stop(t + d + 0.05);
+}
+function noise(d, v, delay, freq) {
+  if (!AC || muted) return;
+  const t = AC.currentTime + (delay || 0);
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  const g = AC.createGain();
+  g.gain.setValueAtTime(v || 0.1, t);
+  g.gain.exponentialRampToValueAtTime(0.0008, t + d);
+  let node = s;
+  if (freq) { const f = AC.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = freq; s.connect(f); node = f; }
+  node.connect(g); g.connect(master);
+  s.start(t); s.stop(t + d + 0.05);
+}
+const SFX = {
+  flick() { noise(0.06, 0.25, 0, 3000); tone(1400, 0.1, 'square', 0.06, 2800); },
+  tick() { tone(1000 + Math.random() * 300, 0.025, 'triangle', 0.07); },
+  land() { noise(0.08, 0.2, 0, 1200); tone(300, 0.08, 'square', 0.06, 150); },
+  card() { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.08, 'triangle', 0.12, null, i * 0.04)); tone(1568, 0.12, 'square', 0.03, null, 0.16); },
+  win() {
+    const n = [523, 659, 784, 1046];
+    n.forEach((f, i) => { tone(f, 0.1, 'square', 0.06, null, i * 0.08); tone(f / 2, 0.1, 'triangle', 0.12, null, i * 0.08); });
+    tone(1046, 0.35, 'square', 0.06, null, 0.32); tone(1318, 0.35, 'square', 0.04, null, 0.32); tone(262, 0.35, 'triangle', 0.12, null, 0.32);
+  },
+  damage() { noise(0.3, 0.35); tone(240, 0.3, 'square', 0.1, 50); },
+  over() {
+    [392, 330, 262, 196].forEach((f, i) => tone(f, 0.22, 'square', 0.08, null, i * 0.22));
+    tone(98, 0.9, 'triangle', 0.15, 49, 0.88); noise(0.6, 0.15, 0.88, 400);
+  },
+  clear() {
+    const n = [523, 523, 523, 659, 784, 1046];
+    const dl = [0, 0.1, 0.2, 0.3, 0.45, 0.6];
+    n.forEach((f, i) => { tone(f, 0.12, 'square', 0.07, null, dl[i]); tone(f / 2, 0.12, 'triangle', 0.12, null, dl[i]); });
+    tone(1046, 0.6, 'square', 0.06, null, 0.75); tone(1318, 0.6, 'square', 0.05, null, 0.75); tone(1568, 0.6, 'square', 0.04, null, 0.75);
+  },
+  select() { tone(880, 0.04, 'square', 0.04); },
+  take() { tone(784, 0.06, 'square', 0.06); tone(1175, 0.1, 'square', 0.06, null, 0.06); },
+  dissolve() { noise(0.25, 0.1, 0, 800); tone(600, 0.25, 'triangle', 0.05, 120); },
+  heal() { tone(400, 0.25, 'triangle', 0.12, 1200); tone(800, 0.2, 'square', 0.03, 1600, 0.05); },
+  shield() { tone(1200, 0.3, 'triangle', 0.1, 400); noise(0.1, 0.1, 0, 5000); },
+  deny() { tone(150, 0.1, 'square', 0.06); }
+};
+
+/* =========================================================
+   ドット絵スプライト (プロシージャル生成)
+   ========================================================= */
+function makeSprite(rows, pal) {
+  const h = rows.length, w = rows[0].length;
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const x = c.getContext('2d');
+  for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+    const ch = rows[j][i];
+    if (ch !== '.' && pal[ch]) { x.fillStyle = pal[ch]; x.fillRect(i, j, 1, 1); }
+  }
+  return c;
+}
+const CROWN = [
+  'y.....y.....y',
+  'g.....g.....g',
+  'gg...ggg...gg',
+  'ggg.ggggg.ggg',
+  'ggggggggggggg',
+  'grgggbbbgggrg',
+  'ggggggggggggg',
+  '.ggggggggggg.'
+];
+const SKULL = [
+  '...wwwwww...',
+  '..wwwwwwww..',
+  '.wwwwwwwwww.',
+  '.wwwwwwwwww.',
+  '.wddwwwwddw.',
+  '.wddwwwwddw.',
+  '.wwwwddwwww.',
+  '..wwwddwww..',
+  '...wwwwww...',
+  '...wdwdwd...',
+  '...wwwwww...'
+];
+function makeCoin(heads, silhouette) {
+  const S = 32;
+  const c = document.createElement('canvas'); c.width = S; c.height = S;
+  const x = c.getContext('2d');
+  const P = heads
+    ? { out: '#5a3300', rim: '#e09a1a', face: '#ffd23f', hi: '#fff1a8', sh: '#c98a10', edge: '#8a5a10' }
+    : { out: '#1e1033', rim: '#7a68a8', face: '#b8a8e0', hi: '#efe8ff', sh: '#6c5a9c', edge: '#3c2c60' };
+  for (let j = 0; j < S; j++) for (let i = 0; i < S; i++) {
+    const dx = i - 15.5, dy = j - 15.5, r = Math.sqrt(dx * dx + dy * dy);
+    let col = null;
+    if (r <= 15.6) {
+      if (silhouette) col = r > 14.6 ? P.out : P.edge;
+      else if (r > 14.6) col = P.out;
+      else if (r > 12.6) col = (dx + dy < -4) ? P.hi : (dx + dy > 10 ? P.sh : P.rim);
+      else if (r > 11.6) col = P.sh;
+      else {
+        col = P.face;
+        const a = Math.atan2(dy, dx);
+        if (r > 8.5 && r < 10.5 && a < -1.9 && a > -2.9) col = P.hi;
+      }
+    }
+    if (col) { x.fillStyle = col; x.fillRect(i, j, 1, 1); }
+  }
+  if (!silhouette) {
+    if (heads) x.drawImage(makeSprite(CROWN, { g: '#a8650a', y: '#fff6c0', r: '#e83a3a', b: '#3a8ae8' }), 10, 12);
+    else x.drawImage(makeSprite(SKULL, { w: '#f4efff', d: '#2a1840' }), 10, 10);
+  }
+  return c;
+}
+const COIN_H = makeCoin(true), COIN_T = makeCoin(false);
+const EDGE_H = makeCoin(true, true), EDGE_T = makeCoin(false, true);
+
+const HEART_ROWS = ['.rr.rr.', 'rhrrrrr', 'rrrrrrr', '.rrrrr.', '..rrr..', '...r...'];
+const HEART = makeSprite(HEART_ROWS, { r: '#ff3b5c', h: '#ffc0cc' });
+const HEART_E = makeSprite(HEART_ROWS, { r: '#4a3f66', h: '#5a4f76' });
+const SPEAKER = makeSprite(['...w....', '..ww....', 'wwww.w..', 'wwww..w.', 'wwww..w.', 'wwww.w..', '..ww....', '...w....'], { w: '#e8e0ff' });
+
+const ICON_ROWS = {
+  heart: ['.XX.XX..', 'XYXXXXX.', 'XXXXXXX.', 'XXXXXXX.', '.XXXXX..', '..XXX...', '...X....', '........'],
+  coin: ['..XXXX..', '.XYYYYX.', 'XYYXXYYX', 'XYXYYYYX', 'XYXYYYYX', 'XYYXXYYX', '.XYYYYX.', '..XXXX..'],
+  star: ['...XX...', '...XX...', 'XXXXXXXX', '.XXXXXX.', '..XXXX..', '.XXXXXX.', '.XX..XX.', 'XX....XX'],
+  shield: ['XXXXXXXX', 'XYYYYYYX', 'XYYXXYYX', 'XYXXXXYX', 'XYYXXYYX', '.XYYYYX.', '..XYYX..', '...XX...'],
+  card: ['..XXXXXX', '..XYYYYX', 'XXXXXXYX', 'XYYYYXYX', 'XYXXYXYX', 'XYYYYXXX', 'XYYYYX..', 'XXXXXX..'],
+  clover: ['.XX..XX.', 'XXXXXXXX', 'XXXYYXXX', '.XYYYYX.', '.XYYYYX.', 'XXXYYXXX', 'XXXXXXXX', '.XX..XX.'],
+  target: ['..XXXX..', '.X....X.', 'X..XX..X', 'X.XYYX.X', 'X.XYYX.X', 'X..XX..X', '.X....X.', '..XXXX..'],
+  arrow: ['...XX...', '..XXXX..', '.XXXXXX.', 'XXXXXXXX', '..XXXX..', '..XXXX..', '..XXXX..', '..XXXX..'],
+  eye: ['........', '..XXXX..', '.XYYYYX.', 'XYYXXYYX', 'XYYXXYYX', '.XYYYYX.', '..XXXX..', '........']
+};
+const ICON_PAL = {
+  heart: { X: '#ff3b5c', Y: '#ffc0cc' },
+  coin: { X: '#a8650a', Y: '#ffd23f' },
+  star: { X: '#ffe14a' },
+  shield: { X: '#9fd0ff', Y: '#3a6ad0' },
+  card: { X: '#e0e0f0', Y: '#6a5aa8' },
+  clover: { X: '#5ee06a', Y: '#b8ffb0' },
+  target: { X: '#ff6b6b', Y: '#ffe14a' },
+  arrow: { X: '#5ee0ff' },
+  eye: { X: '#c0a0ff', Y: '#ffffff' }
+};
+const ICONS = {};
+for (const k in ICON_ROWS) ICONS[k] = makeSprite(ICON_ROWS[k], ICON_PAL[k]);
+
+/* =========================================================
+   ゲーム状態
+   ========================================================= */
+let state = 'TITLE';   // TITLE / READY / TOSSING / RESULT / REWARD / GAMEOVER
+let G = null;          // ゲーム全体の状態
+let T = null;          // turnState
+let selected = -1;     // 選択中の手札index
+let reward = null;     // 報酬フェーズ情報
+let UID = 1;
+let now = 0;
+
+const timers = [];
+function after(ms, fn) { timers.push({ t: ms, fn }); }
+const locked = () => state === 'TOSSING' || state === 'RESULT' || timers.length > 0;
+
+function freshTurn() {
+  return {
+    probAdd: 0, probOverride: null, scoreAdd: 0, scoreMult: 1.0, totalScoreMult: 1.0,
+    noReward: false, noMoreCards: false, rewardCount: 3, rewardMinRarity: 'N', rewardPickCount: 1,
+    rerollAvailable: false, shieldNegate: false, rerollCoin: false, surviveLethal: false,
+    instantDeathOnLose: false, extraDamageOnLose: 0, streakBonusOnWin: 0,
+    healOnWin: false // 天秤用
+  };
+}
+
+/* ---------- 演出 ---------- */
+const particles = [], floats = [], dissolves = [];
+let shake = 0, flash = { c: '#fff', a: 0 }, hitstop = 0;
+function floatText(text, x, y, c, sz) { floats.push({ text, x, y, c: c || '#fff', sz: sz || 14, t: 0, life: 1.3 }); }
+function burst(x, y, n, cols, spd) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = rand(40, spd || 180);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, c: pick(cols), s: pick([2, 3, 4]), life: rand(0.5, 1.0), t: 0 });
+  }
+}
+function doFlash(c, a) { flash.c = c; flash.a = a; }
+
+/* ---------- コイン ---------- */
+const coin = { angle: 0, spinning: false, t: 0, dur: 1100, start: 0, end: 0, jump: 0, lastHalf: 0, result: true, face: 'H' };
+
+/* =========================================================
+   カードマスターデータ (全39種)
+   ========================================================= */
+const RAR = { N: { main: '#e0e0e8', dark: '#8a8a99' }, R: { main: '#38d8ff', dark: '#1d6fd0' }, SR: { main: '#ffd23f', dark: '#a8650a' } };
+function rarCol(r) {
+  if (r === 'SR') {
+    const h = (now / 6) % 360;
+    return { main: `hsl(${h},100%,65%)`, dark: `hsl(${(h + 40) % 360},90%,40%)` };
+  }
+  return RAR[r];
+}
+const disc1 = { needOthers: 1, costT: '他の手札1枚をランダム破棄', pay() { return { discarded: discardRandomOther() }; } };
+const discAll = { costT: '他の手札をすべて破棄', pay() { return { discarded: discardAll() }; } };
+const pct = inst => '+' + inst.power + '%';
+
+function queueDebuff(i, v) { while (G.debuffQueue.length <= i) G.debuffQueue.push(0); G.debuffQueue[i] += v; }
+function addBuff(b) { G.activeBuffs.push(b); }
+const isPolishable = c => CARDS[c.id].power !== undefined;
+function condFail(c) { const d = CARDS[c.id]; return d.cond ? d.cond(c) : null; }
+function copyCands(self) {
+  return G.hand.filter(c => c !== self && c.id !== 'c_copy' && c.id !== 'c_mirror' && !condFail(c));
+}
+
+const CARDS = {
+  /* ---- 共通 ---- */
+  c_reroll: { name: 'リロール', r: 'N', m: 'c', icon: 'card', costT: 'なし', sh: () => '報酬引直し',
+    desc: () => '報酬画面で1回だけ報酬を引き直せる', eff() { T.rerollAvailable = true; } },
+  c_draw: { name: 'ドロー', r: 'N', m: 'c', icon: 'card', costT: 'なし', sh: () => 'N +1枚',
+    desc: () => 'ランダムなNカードを1枚手札に加える', eff() { addCard(randCardExact('N')); } },
+  c_scout: { name: '偵察', r: 'N', m: 'c', icon: 'eye', costT: 'なし', sh: () => '報酬5枚',
+    desc: () => '次の報酬の提示枚数が5枚になる', eff() { T.rewardCount = 5; } },
+  c_copy: { name: 'コピー', r: 'N', m: 'c', icon: 'card', needOthers: 1, costT: 'なし', condT: '他の手札1枚以上', sh: () => '効果複製',
+    desc: () => '他の手札1枚の効果をランダムにコピーして発動(元のカードは残る)',
+    cond(inst) { return copyCands(inst).length ? null : 'コピーできるカードがない'; },
+    eff(inst) {
+      const cs = copyCands(inst); if (!cs.length) return;
+      const c = pick(cs);
+      floatText('COPY:' + CARDS[c.id].name, 180, 300, '#9ff', 13);
+      runEffect(c, { discarded: 0 });
+      G.lastUsed = { id: c.id, power: c.power };
+    } },
+  c_fusion: { name: '合成', r: 'R', m: 'c', icon: 'card', ...disc1, sh: () => 'R↑ +1枚',
+    desc: () => 'ランダムなR以上のカードを1枚手札に加える', eff() { addCard(randCard('R')); } },
+  c_refresh: { name: '刷新', r: 'R', m: 'c', icon: 'card', ...discAll, needOthers: 1, sh: () => '手札入替',
+    desc: () => '破棄した枚数と同じ数だけ、ランダムな新しいカードを手札に加える',
+    eff(inst, info) { for (let i = 0; i < (info.discarded || 0); i++) addCard(randCard('N')); } },
+  c_greed: { name: '強欲', r: 'R', m: 'c', icon: 'card', costT: 'このターン表確率-10%', sh: () => 'R↑ +1枚',
+    pay() { T.probAdd -= 10; }, desc: () => 'ランダムなR以上のカードを1枚手札に加える', eff() { addCard(randCard('R')); } },
+  c_mirror: { name: 'ミラー', r: 'R', m: 'c', icon: 'card', ...disc1, condT: 'このターンに使用したカードがある', sh: () => '直前再発動',
+    desc: () => '直前に使用したカードの効果を再度発動' + (G && G.lastUsed ? `(${CARDS[G.lastUsed.id].name})` : ''),
+    cond() {
+      if (!G.lastUsed) return 'このターン直前に使用したカードがない';
+      return condFail(G.lastUsed) ? '直前のカードの条件を満たしていない' : null;
+    },
+    eff() {
+      if (!G.lastUsed) return;
+      floatText('MIRROR:' + CARDS[G.lastUsed.id].name, 180, 300, '#9ff', 13);
+      runEffect(G.lastUsed, { discarded: 0 });
+    } },
+  c_rewind: { name: '巻き戻し', r: 'SR', m: 'c', icon: 'shield', ...disc1, sh: () => '裏を無効',
+    desc: () => '次の1投で裏が出ても無効化し、そのターンをノーカンで終了する', eff() { T.shieldNegate = true; } },
+  c_pandora: { name: 'パンドラ', r: 'SR', m: 'c', icon: 'star', ...discAll, sh: () => 'SR +2枚',
+    desc: () => '手札をすべて破棄し、ランダムなSRカードを2枚手札に加える',
+    eff() { addCard(randCardExact('SR')); addCard(randCardExact('SR')); } },
+
+  /* ---- Mode 1 ---- */
+  m1_chip: { name: 'チップ', r: 'N', m: 'm1', icon: 'coin', costT: 'なし', sh: () => '+150pt',
+    desc: () => 'このターン勝利時、獲得ポイント+150', eff() { T.scoreAdd += 150; } },
+  m1_streak: { name: '連勝賞', r: 'N', m: 'm1', icon: 'coin', costT: 'なし', sh: () => '+' + (G ? G.streak * 30 : 0) + 'pt',
+    desc: () => '即座に 連勝数×30pt を獲得' + (G ? `(現在 +${G.streak * 30}pt)` : ''), eff() { G.score += G.streak * 30; } },
+  m1_777: { name: '777', r: 'N', m: 'm1', icon: 'star', costT: 'なし', condT: '連勝数の1の位が7', sh: () => '+777pt',
+    cond() { return G.streak % 10 === 7 ? null : '連勝数の1の位が7のときのみ使用可'; },
+    desc: () => '即座に777ptを獲得', eff() { G.score += 777; } },
+  m1_amp: { name: '増幅', r: 'R', m: 'm1', icon: 'arrow', costT: '勝利時の報酬なし', sh: () => '累計x1.5',
+    pay() { T.noReward = true; }, desc: () => '勝利時、累計ポイントが1.5倍になる', eff() { T.totalScoreMult *= 1.5; } },
+  m1_cash: { name: '換金', r: 'R', m: 'm1', icon: 'coin', ...discAll, needOthers: 1, sh: () => '破棄×350',
+    desc: () => '即座に 破棄した枚数×350pt を獲得', eff(inst, info) { G.score += (info.discarded || 0) * 350; } },
+  m1_allin: { name: '全賭け', r: 'R', m: 'm1', icon: 'coin', ...discAll, needOthers: 1, sh: () => '倍率UP',
+    desc: () => 'このターンの獲得pt倍率 ×(1+破棄した枚数×0.5)', eff(inst, info) { T.scoreMult *= (1 + (info.discarded || 0) * 0.5); } },
+  m1_jackpot: { name: '大当たり', r: 'SR', m: 'm1', icon: 'star', costT: '裏が出たら残ライフに関わらず即死', sh: () => '獲得x3.0',
+    pay() { T.instantDeathOnLose = true; }, desc: () => 'このターンの獲得ポイント×3.0', eff() { T.scoreMult *= 3.0; } },
+  m1_golden: { name: '黄金化', r: 'SR', m: 'm1', icon: 'coin', costT: 'このターンはこれ以降カード使用不可', sh: () => '3T 獲得x2',
+    pay() { T.noMoreCards = true; }, desc: () => '3ターンの間、勝利時の獲得ポイントが2倍',
+    eff() { addBuff({ type: 'mult', value: 2, turns: 3, name: '黄金' }); } },
+  m1_last: { name: '背水', r: 'N', m: 'm1', icon: 'heart', costT: 'なし', condT: 'ライフが1', sh: () => '+800pt',
+    cond() { return G.life === 1 ? null : 'ライフ1のときのみ使用可'; },
+    desc: () => 'このターン勝利時、獲得ポイント+800', eff() { T.scoreAdd += 800; } },
+  m1_heal: { name: '治療', r: 'N', m: 'm1', icon: 'heart', costT: '300pt', condT: '300pt以上 かつ ライフ3未満', sh: () => 'ライフ+1',
+    cond() { return (G.score >= 300 && G.life < 3) ? null : '300pt以上かつライフ3未満のときのみ'; },
+    desc: () => '300ptを支払い、ライフ+1', eff() { G.score -= 300; G.life = Math.min(3, G.life + 1); SFX.heal(); } },
+  m1_blood: { name: '血銭', r: 'R', m: 'm1', icon: 'heart', costT: 'ライフ-1', condT: 'ライフ2以上', sh: () => '+600pt',
+    cond() { return G.life > 1 ? null : 'ライフ2以上のときのみ使用可'; },
+    pay() { G.life -= 1; shake = 6; SFX.damage(); }, desc: () => '即座に600ptを獲得', eff() { G.score += 600; } },
+  m1_scale: { name: '天秤', r: 'R', m: 'm1', icon: 'heart', costT: '裏なら追加で1ダメージ(計2)', sh: () => '表でライフ+1',
+    pay() { T.extraDamageOnLose += 1; }, desc: () => '次の1投で表が出たらライフ+1', eff() { T.healOnWin = true; } },
+  m1_pact: { name: '契約', r: 'R', m: 'm1', icon: 'heart', costT: 'ライフ-1', condT: 'ライフ2以上', sh: () => '2T +1000',
+    cond() { return G.life > 1 ? null : 'ライフ2以上のときのみ使用可'; },
+    pay() { G.life -= 1; shake = 6; SFX.damage(); }, desc: () => '2ターンの間、勝利時の獲得ポイント+1000',
+    eff() { addBuff({ type: 'add', value: 1000, turns: 2, name: '契約' }); } },
+  m1_elixir: { name: '秘薬', r: 'SR', m: 'm1', icon: 'heart', ...discAll, condT: 'ライフ3未満', sh: () => 'ライフ+1',
+    cond() { return G.life < 3 ? null : 'ライフ3未満のときのみ使用可'; },
+    desc: () => 'ライフ+1', eff() { G.life = Math.min(3, G.life + 1); SFX.heal(); } },
+  m1_revive: { name: '蘇生', r: 'SR', m: 'm1', icon: 'shield', ...disc1, sh: () => '致死耐え',
+    desc: () => 'このターン裏でライフ0になってもライフ1で生存', eff() { T.surviveLethal = true; } },
+
+  /* ---- Mode 2 ---- */
+  m2_weight: { name: '重り', r: 'N', m: 'm2', icon: 'clover', power: 15, probUp: true, costT: 'なし', sh: pct,
+    desc: i => `表確率 +${i.power}%`, eff(i) { T.probAdd += i.power; } },
+  m2_focus: { name: '集中', r: 'N', m: 'm2', icon: 'clover', power: 8, probUp: true, costT: 'なし', sh: i => `3T +${i.power}%`,
+    desc: i => `3ターンの間、表確率 +${i.power}%`, eff(i) { addBuff({ type: 'prob', value: i.power, turns: 3, name: '集中' }); } },
+  m2_wind: { name: '追い風', r: 'N', m: 'm2', icon: 'clover', power: 20, probUp: true, costT: 'なし', condT: '前ターンに確率UPカードを使用', sh: pct,
+    cond() { return G.prevUsedProbUp ? null : '前ターンに確率UPカードを使っていない'; },
+    desc: i => `表確率 +${i.power}%`, eff(i) { T.probAdd += i.power; } },
+  m2_sense: { name: '直感', r: 'R', m: 'm2', icon: 'clover', power: 35, probUp: true, costT: '次ターン表確率-15%', sh: pct,
+    pay() { queueDebuff(0, -15); }, desc: i => `表確率 +${i.power}%`, eff(i) { T.probAdd += i.power; } },
+  m2_awake: { name: '覚醒', r: 'R', m: 'm2', icon: 'clover', power: 40, probUp: true, costT: 'なし', condT: '連勝数が5の倍数(0除く)', sh: pct,
+    cond() { return (G.streak > 0 && G.streak % 5 === 0) ? null : '連勝数が5の倍数のときのみ使用可'; },
+    desc: i => `表確率 +${i.power}%`, eff(i) { T.probAdd += i.power; } },
+  m2_exact: { name: '精密', r: 'R', m: 'm2', icon: 'target', probUp: true, costT: 'このターンはこれ以降カード使用不可', sh: () => '75%固定',
+    pay() { T.noMoreCards = true; }, desc: () => '表確率を75%に固定(他の補正を上書き)', eff() { T.probOverride = 75; } },
+  m2_cheat: { name: 'イカサマ', r: 'SR', m: 'm2', icon: 'target', probUp: true, costT: '勝利時の報酬なし', sh: () => '95%固定',
+    pay() { T.noReward = true; }, desc: () => '表確率を95%に固定', eff() { T.probOverride = 95; } },
+  m2_warp: { name: '歪曲', r: 'SR', m: 'm2', icon: 'target', probUp: true, costT: '次の2ターン表確率-15%', sh: () => '90%固定',
+    pay() { queueDebuff(0, -15); queueDebuff(1, -15); }, desc: () => '表確率を90%に固定', eff() { T.probOverride = 90; } },
+  m2_polish: { name: '研磨', r: 'N', m: 'm2', icon: 'arrow', costT: 'なし', condT: '他の手札に確率UP(数値)カード', sh: () => '数値x1.5',
+    cond(inst) { return G.hand.some(c => c !== inst && isPolishable(c)) ? null : '手札に確率UPカードがない'; },
+    desc: () => '手札にある確率UPカードの数値を1.5倍(切り上げ)に強化',
+    eff() { G.hand.forEach(c => { if (isPolishable(c)) { c.power = Math.ceil(c.power * 1.5); c.born = now; } }); } },
+  m2_shoe: { name: '蹄鉄', r: 'N', m: 'm2', icon: 'eye', costT: 'なし', sh: () => '報酬R以上',
+    desc: () => '次の報酬がすべてR以上になる', eff() { T.rewardMinRarity = 'R'; } },
+  m2_fork: { name: '分岐点', r: 'R', m: 'm2', icon: 'card', costT: 'このターン表確率-10%', sh: () => '報酬2枚',
+    pay() { T.probAdd -= 10; }, desc: () => '勝利時、報酬を2枚連続で選べる', eff() { T.rewardPickCount = 2; } },
+  m2_trade: { name: '等価交換', r: 'R', m: 'm2', icon: 'clover', power: 25, probUp: true, ...disc1, sh: i => `+${i.power}%/2枚`,
+    desc: i => `表確率 +${i.power}% かつ 勝利時に報酬を2枚選べる`, eff(i) { T.probAdd += i.power; T.rewardPickCount = 2; } },
+  m2_retry: { name: '再挑戦', r: 'SR', m: 'm2', icon: 'shield', ...disc1, sh: () => '裏で振直し',
+    desc: () => '裏が出た場合、1回だけ自動で再抽選する', eff() { T.rerollCoin = true; } },
+  m2_leap: { name: '跳躍', r: 'SR', m: 'm2', icon: 'arrow', costT: 'このターン表確率-15%', sh: () => '連勝+2',
+    pay() { T.probAdd -= 15; }, desc: () => '勝利時、通常の+1に加えてさらに+2連勝', eff() { T.streakBonusOnWin += 2; } }
+};
+const IDS = Object.keys(CARDS);
+
+/* ---------- カード生成 ---------- */
+function poolFor(r) {
+  const mm = G.mode === 1 ? 'm1' : 'm2';
+  return IDS.filter(id => CARDS[id].r === r && (CARDS[id].m === 'c' || CARDS[id].m === mm));
+}
+function rollRarity(min) {
+  const x = Math.random() * 100;
+  if (min === 'SR') return 'SR';
+  if (min === 'R') return x < 75 ? 'R' : 'SR';   // R:SR = 30:10
+  return x < 60 ? 'N' : x < 90 ? 'R' : 'SR';
+}
+function mk(id) { return { uid: UID++, id, power: CARDS[id].power || 0, born: now }; }
+function randCard(min) { return mk(pick(poolFor(rollRarity(min)))); }
+function randCardExact(r) { return mk(pick(poolFor(r))); }
+
+/* ---------- 手札操作 ---------- */
+function slotRect(i) { const w = 78, h = 112, g = 8; return { x: 12 + i * (w + g), y: 476, w, h }; }
+function dissolveAt(inst, i) {
+  const r = slotRect(i);
+  dissolves.push({ inst, x: r.x, y: r.y, w: r.w, h: r.h, t: 0 });
+  burst(r.x + r.w / 2, r.y + r.h / 2, 14, ['#777', '#bbb', '#fff', RAR[CARDS[inst.id].r].main], 120);
+  SFX.dissolve();
+}
+function discardRandomOther() {
+  if (!G.hand.length) return 0;
+  const i = randInt(G.hand.length);
+  const [c] = G.hand.splice(i, 1);
+  dissolveAt(c, i);
+  return 1;
+}
+function discardAll() {
+  const n = G.hand.length;
+  G.hand.forEach((c, i) => dissolveAt(c, i));
+  G.hand = [];
+  return n;
+}
+function addCard(inst) {
+  if (G.hand.length >= 4) {
+    const i = randInt(G.hand.length);
+    const [c] = G.hand.splice(i, 1);
+    dissolveAt(c, i);
+    floatText('手札満杯! ' + CARDS[c.id].name + 'が消滅', 180, 452, '#ff7b7b', 12);
+  }
+  inst.born = now;
+  G.hand.push(inst);
+}
+
+/* ---------- 確率・バフ ---------- */
+const buffSum = type => G.activeBuffs.filter(b => b.type === type).reduce((a, b) => a + b.value, 0);
+const buffMult = () => G.activeBuffs.filter(b => b.type === 'mult').reduce((a, b) => a * b.value, 1);
+function tickBuffs() { G.activeBuffs.forEach(b => b.turns--); G.activeBuffs = G.activeBuffs.filter(b => b.turns > 0); }
+function curProb() {
+  if (T.probOverride !== null) return T.probOverride;
+  return clamp(50 + T.probAdd + buffSum('prob') + G.nextTurnDebuff, 5, 95);
+}
+
+/* ---------- カード使用 ---------- */
+function cardBlock(inst) {
+  const d = CARDS[inst.id];
+  if (T.noMoreCards) return 'このターンはもうカードを使えない';
+  const others = G.hand.length - 1;
+  if (d.needOthers && others < d.needOthers) return '他の手札が' + d.needOthers + '枚以上必要';
+  if (d.cond) return d.cond(inst);
+  return null;
+}
+function runEffect(inst, info) {
+  const d = CARDS[inst.id];
+  d.eff(inst, info || {});
+  if (d.probUp) G.usedProbUp = true;
+}
+function useCard(i) {
+  const inst = G.hand[i];
+  if (!inst) return;
+  if (cardBlock(inst)) { SFX.deny(); return; }
+  const d = CARDS[inst.id];
+  const before = { p: curProb(), s: G.score, l: G.life };
+  const r = slotRect(i);
+  G.hand.splice(i, 1);            // 使い捨て: 即座に削除
+  selected = -1;
+  SFX.card();
+  burst(r.x + r.w / 2, r.y + 20, 18, [RAR[d.r].main, '#fff'], 160);
+  floatText(d.name + '!', 180, 330, RAR[d.r].main, 16);
+  const info = (d.pay ? d.pay(inst) : null) || {};   // 代償を先に支払う
+  runEffect(inst, info);
+  if (inst.id !== 'c_copy' && inst.id !== 'c_mirror') G.lastUsed = { id: inst.id, power: inst.power };
+  // 変化量のフローティング表示
+  const dp = curProb() - before.p;
+  if (dp) floatText((dp > 0 ? '+' : '') + dp + '%', 180, 236, dp > 0 ? '#7dff8d' : '#ff7d7d', 18);
+  const ds = G.score - before.s;
+  if (ds) floatText((ds > 0 ? '+' : '') + ds + 'pt', 150, 76, ds > 0 ? '#ffd23f' : '#ff7d7d', 16);
+  const dl = G.life - before.l;
+  if (dl) floatText((dl > 0 ? '+' : '') + dl + ' LIFE', 284, 76, dl > 0 ? '#7dff8d' : '#ff5b7c', 14);
+}
+
+/* =========================================================
+   ステート遷移
+   ========================================================= */
+function newGame(mode) {
+  G = {
+    mode, life: 3, maxLife: 3, score: 0, streak: 0, maxStreak: 0, hand: [],
+    activeBuffs: [], debuffQueue: [], nextTurnDebuff: 0,
+    prevUsedProbUp: false, usedProbUp: false, lastUsed: null,
+    tossProb: 50, banner: null, result: null, turn: 0
+  };
+  coin.face = 'H'; coin.angle = 0;
+  timers.length = 0;
+  if (mode === 2) {
+    // Mode 2: 開始時にスタートカードを1枚選択
+    T = freshTurn();
+    openReward();
+    reward.start = true;
+  } else startTurn();
+}
+function startTurn() {
+  T = freshTurn();
+  G.nextTurnDebuff = G.debuffQueue.length ? G.debuffQueue.shift() : 0;
+  G.prevUsedProbUp = G.usedProbUp;
+  G.usedProbUp = false;
+  G.lastUsed = null;
+  G.banner = null;
+  G.turn++;
+  selected = -1;
+  reward = null;
+  state = 'READY';
+}
+function doToss() {
+  if (state !== 'READY' || locked()) return;
+  selected = -1;
+  G.tossProb = curProb();
+  state = 'TOSSING';
+  spin(Math.random() * 100 < G.tossProb);
+}
+function spin(heads) {
+  G.banner = null;
+  coin.result = heads;
+  coin.start = coin.face === 'H' ? 0 : Math.PI;
+  coin.end = (heads ? 0 : Math.PI) + Math.PI * 2 * 8;
+  coin.t = 0;
+  coin.dur = 1100;
+  coin.spinning = true;
+  coin.lastHalf = Math.floor((coin.start + Math.PI / 2) / Math.PI);
+  SFX.flick();
+}
+function onLand() {
+  coin.spinning = false;
+  coin.face = coin.result ? 'H' : 'T';
+  coin.angle = coin.result ? 0 : Math.PI;
+  coin.jump = 0;
+  SFX.land();
+  hitstop = 0.09;
+  doFlash(coin.result ? '#ffffff' : '#ff0030', coin.result ? 0.55 : 0.45);
+  state = 'RESULT';
+  after(20, () => resolve(coin.result));
+}
+function resolve(heads) {
+  if (heads) { win(); return; }
+  if (T.rerollCoin) {
+    T.rerollCoin = false;
+    G.banner = { text: 'TAILS → RETRY!', c: '#e0a0ff' };
+    floatText('再挑戦!', 180, 140, '#e0a0ff', 20);
+    SFX.shield();
+    after(800, () => { state = 'TOSSING'; spin(Math.random() * 100 < G.tossProb); });
+    return;
+  }
+  if (T.shieldNegate) {
+    G.banner = { text: 'NO COUNT', c: '#9fd0ff' };
+    floatText('巻き戻し! ノーカン', 180, 140, '#9fd0ff', 18);
+    SFX.shield();
+    burst(180, 168, 24, ['#9fd0ff', '#fff', '#3a6ad0']);
+    tickBuffs();
+    after(1100, startTurn);
+    return;
+  }
+  lose();
+}
+function win() {
+  SFX.win();
+  G.banner = { text: 'HEADS!', c: '#ffd23f' };
+  burst(180, 168, 36, ['#ffd23f', '#fff1a8', '#ffffff', '#e09a1a'], 220);
+  const inc = 1 + T.streakBonusOnWin;
+  G.streak += inc;
+  G.maxStreak = Math.max(G.maxStreak, G.streak);
+  floatText('+' + inc + ' STREAK', 50, 80, '#7dffff', 14);
+  if (G.mode === 1) {
+    const base = 100 + G.streak * 20;
+    const add = T.scoreAdd + buffSum('add');
+    const gained = (base + add) * T.scoreMult * buffMult();
+    const old = G.score;
+    G.score = Math.floor((G.score + gained) * T.totalScoreMult);
+    floatText('+' + (G.score - old) + 'pt', 180, 130, '#ffd23f', 22);
+    if (T.healOnWin && G.life < 3) {
+      G.life = Math.min(3, G.life + 1);
+      SFX.heal();
+      floatText('+1 LIFE', 284, 80, '#7dff8d', 14);
+    }
+  }
+  tickBuffs();
+  after(1200, () => {
+    if (T.noReward) { floatText('報酬なし', 180, 200, '#aaa', 16); startTurn(); }
+    else openReward();
+  });
+}
+function lose() {
+  G.banner = { text: 'TAILS...', c: '#c090ff' };
+  SFX.damage();
+  shake = 12;
+  burst(180, 168, 30, ['#7a68a8', '#b8a8e0', '#2a1840', '#ff3b5c'], 200);
+  if (G.mode === 2) { tickBuffs(); after(1100, () => gameOver(false)); return; }
+  G.streak = 0;
+  let dmg = 1 + T.extraDamageOnLose;
+  if (T.instantDeathOnLose) dmg = Math.max(dmg, G.life);
+  G.life -= dmg;
+  floatText('-' + dmg + ' LIFE', 284, 80, '#ff5b7c', 16);
+  tickBuffs();
+  if (G.life <= 0) {
+    if (T.surviveLethal) {
+      G.life = 1;
+      after(500, () => { SFX.heal(); floatText('蘇生! LIFE 1', 180, 140, '#7dff8d', 20); });
+      after(1300, startTurn);
+    } else {
+      G.score = 0;
+      after(1100, () => gameOver(false));
+    }
+  } else {
+    after(1200, startTurn);
+  }
+}
+const lifeMult = l => l >= 3 ? 2.0 : l === 2 ? 1.2 : l === 1 ? 1.0 : 0.0;
+function dropOut() {
+  if (state !== 'READY' || G.mode !== 1 || locked()) return;
+  gameOver(true);
+}
+function gameOver(cleared) {
+  state = 'GAMEOVER';
+  selected = -1;
+  if (G.mode === 1) {
+    const mult = cleared ? lifeMult(G.life) : 0;
+    const fin = cleared ? Math.floor(G.score * mult) : 0;
+    const nr = fin > hs1;
+    if (nr) { hs1 = fin; LS.set('ctr_hs1', hs1); }
+    G.result = { cleared, raw: G.score, mult, fin, newRecord: nr };
+  } else {
+    const nr = G.streak > hs2;
+    if (nr) { hs2 = G.streak; LS.set('ctr_hs2', hs2); }
+    G.result = { cleared: false, fin: G.streak, newRecord: nr };
+  }
+  if (cleared) { SFX.clear(); burst(180, 200, 50, ['#ffd23f', '#fff', '#7dffff', '#ff7bd5'], 260); }
+  else { SFX.over(); shake = 16; doFlash('#ff0030', 0.5); }
+}
+
+/* ---------- 報酬 ---------- */
+function genOffer() {
+  const arr = [], seen = new Set();
+  for (let i = 0; i < T.rewardCount; i++) {
+    let c;
+    for (let k = 0; k < 15; k++) { c = randCard(T.rewardMinRarity); if (!seen.has(c.id)) break; }
+    seen.add(c.id); arr.push(c);
+  }
+  return arr;
+}
+function openReward() {
+  state = 'REWARD';
+  reward = { offer: genOffer(), picks: T.rewardPickCount, rerolls: T.rerollAvailable ? 1 : 0, sel: -1 };
+}
+function takeReward() {
+  if (!reward || reward.picks <= 0 || !reward.offer[reward.sel]) return;
+  const [c] = reward.offer.splice(reward.sel, 1);
+  addCard(c);
+  SFX.take();
+  reward.picks--;
+  reward.sel = -1;
+  if (reward.picks <= 0 || !reward.offer.length) after(450, startTurn);
+}
+function rerollReward() {
+  if (!reward || reward.rerolls <= 0) return;
+  reward.rerolls--;
+  reward.offer = genOffer();
+  reward.sel = -1;
+  SFX.card();
+}
+
+/* =========================================================
+   描画ヘルパー
+   ========================================================= */
+const UI = [];
+const ptr = { x: -1, y: -1, down: false, in(x, y, w, h) { return this.x >= x && this.x < x + w && this.y >= y && this.y < y + h; } };
+function font(sz) { ctx.font = sz + "px 'DotGothic16', monospace"; }
+function txt(s, x, y, sz, col, align, outline) {
+  font(sz);
+  ctx.textAlign = align || 'left';
+  ctx.textBaseline = 'middle';
+  if (outline !== false) {
+    ctx.fillStyle = '#0a0614';
+    if (sz >= 18) { ctx.fillText(s, x - 2, y); ctx.fillText(s, x + 2, y); ctx.fillText(s, x, y - 2); ctx.fillText(s, x, y + 2); }
+    ctx.fillText(s, x + 1, y + 1);
+  }
+  ctx.fillStyle = col;
+  ctx.fillText(s, x, y);
+}
+function wrap(text, maxW, sz) {
+  font(sz);
+  const lines = []; let cur = '';
+  for (const ch of text) {
+    if (ch === '\n') { lines.push(cur); cur = ''; continue; }
+    if (ctx.measureText(cur + ch).width > maxW && cur) { lines.push(cur); cur = ch; }
+    else cur += ch;
+  }
+  if (cur) lines.push(cur);
+  return lines;
+}
+function rect(x, y, w, h, c) { ctx.fillStyle = c; ctx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h)); }
+function frame(x, y, w, h, c, t) { rect(x, y, w, t, c); rect(x, y + h - t, w, t, c); rect(x, y, t, h, c); rect(x + w - t, y, t, h, c); }
+
+const BTN_COL = {
+  green: ['#3ec95a', '#1f7a33', '#6ef08a'],
+  yellow: ['#f0b030', '#a0400f', '#ffd36a'],
+  purple: ['#7a5cd6', '#3f2c80', '#a08aff'],
+  blue: ['#3a8ae8', '#1d4a90', '#6ab0ff'],
+  grey: ['#6a6480', '#3a3550', '#8a84a0'],
+  red: ['#e0485a', '#801828', '#ff7888']
+};
+function button(x, y, w, h, label, color, onClick, opt) {
+  opt = opt || {};
+  const en = opt.enabled !== false;
+  const [base, dark, light] = en ? BTN_COL[color] : ['#4a4560', '#2a2540', '#4a4560'];
+  const hov = en && ptr.in(x, y, w, h + 4);
+  const off = hov && ptr.down ? 3 : 0;
+  rect(x - 2, y - 2 + off, w + 4, h + 8 - off, '#0a0614');
+  rect(x, y + off, w, h + 4 - off, dark);
+  rect(x, y + off, w, h, hov ? light : base);
+  rect(x + 2, y + off + 2, w - 4, 3, 'rgba(255,255,255,0.35)');
+  rect(x + 2, y + off + h - 3, w - 4, 2, 'rgba(0,0,0,0.2)');
+  const sz = opt.size || 18;
+  if (opt.sub) {
+    txt(label, x + w / 2, y + off + h / 2 - 7, sz, en ? '#fff' : '#888', 'center');
+    txt(opt.sub, x + w / 2, y + off + h / 2 + 11, 11, en ? '#fff8d0' : '#777', 'center');
+  } else txt(label, x + w / 2, y + off + h / 2, sz, en ? '#fff' : '#888', 'center');
+  UI.push({ x, y, w, h: h + 4, fn: onClick, en, always: opt.always });
+}
+function drawIcon(name, x, y, s) { ctx.drawImage(ICONS[name], Math.round(x), Math.round(y), 8 * s, 8 * s); }
+
+/* ---------- カード描画 ---------- */
+function drawCard(inst, x, y, w, h, opt) {
+  opt = opt || {};
+  const d = CARDS[inst.id];
+  const col = rarCol(d.r);
+  x = Math.round(x); y = Math.round(y);
+  rect(x + 3, y + 4, w, h, 'rgba(0,0,0,0.45)');
+  rect(x, y, w, h, col.main);
+  rect(x + 2, y + 2, w - 4, h - 4, col.dark);
+  rect(x + 4, y + 4, w - 8, h - 8, '#1c1530');
+  // ヘッダー
+  rect(x + 4, y + 4, w - 8, 14, 'rgba(255,255,255,0.06)');
+  txt(d.r, x + 8, y + 11, 10, col.main, 'left', false);
+  txt(d.m === 'c' ? '共通' : (d.m === 'm1' ? 'M1' : 'M2'), x + w - 8, y + 11, 9, '#8a80b0', 'right', false);
+  // アイコン
+  const s = opt.big ? 4 : 3;
+  const iy = y + 22;
+  rect(x + w / 2 - 4 * s - 4, iy - 2, 8 * s + 8, 8 * s + 4, 'rgba(255,255,255,0.05)');
+  drawIcon(d.icon, x + w / 2 - 4 * s, iy, s);
+  // 名前
+  let ns = opt.big ? 15 : 13;
+  font(ns);
+  while (ctx.measureText(d.name).width > w - 10 && ns > 9) { ns--; font(ns); }
+  txt(d.name, x + w / 2, y + h * 0.64, ns, '#ffffff', 'center');
+  // 短い効果
+  let ss = 10; const sh = d.sh(inst);
+  font(ss);
+  while (ctx.measureText(sh).width > w - 10 && ss > 8) { ss--; font(ss); }
+  txt(sh, x + w / 2, y + h * 0.83, ss, '#9fe8ff', 'center', false);
+  // 出現フラッシュ
+  const age = now - (inst.born || 0);
+  if (age < 350) rect(x, y, w, h, `rgba(255,255,255,${0.7 * (1 - age / 350)})`);
+  if (opt.dim) rect(x, y, w, h, 'rgba(10,6,20,0.55)');
+}
+function infoLines(inst, maxW, extraReason) {
+  const d = CARDS[inst.id];
+  const out = [];
+  const push = (t, c) => wrap(t, maxW, 11).forEach(l => out.push({ t: l, c }));
+  push('代償: ' + d.costT, '#ffb070');
+  if (d.condT) push('条件: ' + d.condT, '#9fd0ff');
+  push(d.desc(inst), '#ffffff');
+  if (extraReason) push('× ' + extraReason, '#ff6b7b');
+  return out;
+}
+function drawInfoPanel(inst, x, y, w, h, lines) {
+  const d = CARDS[inst.id];
+  const col = rarCol(d.r);
+  rect(x - 2, y - 2, w + 4, h + 4, '#0a0614');
+  rect(x, y, w, h, col.main);
+  rect(x + 2, y + 2, w - 4, h - 4, '#251d45');
+  txt(d.name, x + 10, y + 14, 15, col.main);
+  font(15);
+  txt('[' + d.r + ']', x + 16 + ctx.measureText(d.name).width, y + 14, 11, col.main);
+  lines.forEach((l, i) => txt(l.t, x + 10, y + 32 + i * 14, 11, l.c, 'left', false));
+}
+
+/* =========================================================
+   画面描画
+   ========================================================= */
+const STARS = Array.from({ length: 50 }, () => ({ x: randInt(W), y: randInt(H), p: Math.random() * 6, s: pick([1, 1, 2]) }));
+function drawBG() {
+  rect(0, 0, W, H, '#140f26');
+  for (let y = 0; y < H; y += 32) rect(0, y, W, 16, 'rgba(255,255,255,0.012)');
+  STARS.forEach(s => {
+    const a = 0.3 + 0.7 * Math.abs(Math.sin(now / 900 + s.p));
+    rect(s.x, s.y, s.s, s.s, `rgba(200,190,255,${a * 0.5})`);
+  });
+}
+function drawCoin(cx, cy, angle, scale) {
+  scale = scale || 4;
+  const c = Math.cos(angle);
+  const heads = c >= 0;
+  const full = 32 * scale;
+  const h = Math.max(4, Math.round(full * Math.abs(c) / 4) * 4);
+  const edge = Math.round((1 - Math.abs(c)) * 3) * 4;
+  const x = Math.round(cx - full / 2), y = Math.round(cy - h / 2);
+  if (edge > 0) ctx.drawImage(heads ? EDGE_H : EDGE_T, x, y + edge, full, h);
+  ctx.drawImage(heads ? COIN_H : COIN_T, x, y, full, h);
+}
+function drawCoinShadow(cx, cy, jump) {
+  const k = 1 - Math.min(1, jump / 120) * 0.5;
+  const w = Math.round(96 * k / 4) * 4;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.fillRect(cx - w / 2, cy, w, 4);
+  ctx.fillRect(cx - w / 2 + 8, cy - 4, w - 16, 12);
+}
+function drawMute() {
+  const x = 322, y = 6, w = 32, h = 28;
+  const hov = ptr.in(x, y, w, h);
+  rect(x - 1, y - 1, w + 2, h + 2, '#0a0614');
+  rect(x, y, w, h, hov ? '#4a3f80' : '#2e2656');
+  ctx.drawImage(SPEAKER, x + 8, y + 6, 16, 16);
+  if (muted) {
+    ctx.strokeStyle = '#ff4b5c'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(x + 6, y + 5); ctx.lineTo(x + 26, y + 23); ctx.stroke();
+  }
+  UI.push({ x, y, w, h, en: true, always: true, fn() { muted = !muted; LS.set('ctr_mute', muted); if (!muted) SFX.select(); } });
+}
+
+function drawTitle() {
+  const bob = Math.round(Math.sin(now / 500) * 2) * 2;
+  txt('COIN TOSS', 180, 70 + bob, 40, '#ffd23f', 'center');
+  txt('ROGUELIKE', 180, 112 + bob, 26, '#b8a8ff', 'center');
+  txt('コイントス・ローグライク', 180, 142, 13, '#d0c8f0', 'center');
+  const a = now / 260;
+  drawCoinShadow(180, 286, 0);
+  drawCoin(180, 222, a);
+  button(40, 322, 280, 56, 'MODE 1  スコアアタック', 'yellow', () => { SFX.take(); newGame(1); }, { size: 17, sub: 'ライフ3・チキンレース' });
+  button(40, 396, 280, 56, 'MODE 2  サドンデス', 'purple', () => { SFX.take(); newGame(2); }, { size: 17, sub: '一発アウト・極限連勝' });
+  rect(40, 478, 280, 56, 'rgba(0,0,0,0.3)');
+  frame(40, 478, 280, 56, '#3a3060', 2);
+  txt('MODE1 HIGH SCORE', 56, 495, 12, '#ffd23f');
+  txt(String(hs1), 304, 495, 14, '#fff', 'right');
+  txt('MODE2 BEST STREAK', 56, 518, 12, '#c0a0ff');
+  txt(String(hs2), 304, 518, 14, '#fff', 'right');
+  txt('コインを投げて表を出し続けろ!', 180, 566, 12, '#a098c8', 'center');
+  txt('カードで確率とポイントを操作せよ', 180, 586, 12, '#a098c8', 'center');
+  txt('[SPACE] TOSS  /  [1-4] カード選択', 180, 614, 10, '#5a5280', 'center', false);
+}
+
+function chipList() {
+  const L = [];
+  G.activeBuffs.forEach(b => {
+    if (b.type === 'mult') L.push([`${b.name} 獲得x${b.value} (${b.turns}T)`, '#ffd23f']);
+    if (b.type === 'add') L.push([`${b.name} +${b.value}pt (${b.turns}T)`, '#ffd23f']);
+    if (b.type === 'prob') L.push([`${b.name} +${b.value}% (${b.turns}T)`, '#7dff8d']);
+  });
+  if (G.nextTurnDebuff) L.push([`反動 ${G.nextTurnDebuff}%`, '#ff7d7d']);
+  if (G.debuffQueue.length && G.debuffQueue[0]) L.push([`次T ${G.debuffQueue[0]}%`, '#ff9d7d']);
+  if (!T) return L;
+  if (T.probOverride !== null) L.push([`${T.probOverride}%固定`, '#7dff8d']);
+  if (T.scoreAdd) L.push([`+${T.scoreAdd}pt`, '#ffd23f']);
+  if (T.scoreMult !== 1) L.push([`獲得x${+T.scoreMult.toFixed(2)}`, '#ffd23f']);
+  if (T.totalScoreMult !== 1) L.push([`累計x${+T.totalScoreMult.toFixed(2)}`, '#ffd23f']);
+  if (T.shieldNegate) L.push(['裏無効', '#9fd0ff']);
+  if (T.rerollCoin) L.push(['裏で振直し', '#9fd0ff']);
+  if (T.surviveLethal) L.push(['致死耐え', '#9fd0ff']);
+  if (T.healOnWin) L.push(['表でLIFE+1', '#7dff8d']);
+  if (T.streakBonusOnWin) L.push([`連勝+${T.streakBonusOnWin}`, '#7dffff']);
+  if (T.rewardCount !== 3) L.push([`報酬${T.rewardCount}枚`, '#c0a0ff']);
+  if (T.rewardMinRarity !== 'N') L.push(['報酬R以上', '#c0a0ff']);
+  if (T.rewardPickCount > 1) L.push([`報酬${T.rewardPickCount}枚選択`, '#c0a0ff']);
+  if (T.rerollAvailable) L.push(['報酬引直し', '#c0a0ff']);
+  if (T.instantDeathOnLose) L.push(['裏で即死!', '#ff5b7c']);
+  if (T.extraDamageOnLose) L.push([`被ダメ+${T.extraDamageOnLose}`, '#ff5b7c']);
+  if (T.noReward) L.push(['報酬なし', '#ff7d7d']);
+  if (T.noMoreCards) L.push(['カード封印', '#ff7d7d']);
+  return L;
+}
+
+function drawGame() {
+  /* --- 上部 HUD --- */
+  rect(0, 0, W, 84, '#1d1536');
+  rect(0, 84, W, 2, '#3a3060');
+  txt(G.mode === 1 ? 'MODE 1 : SCORE ATTACK' : 'MODE 2 : SUDDEN DEATH', 10, 16, 11, G.mode === 1 ? '#ffd23f' : '#c0a0ff');
+  txt('TURN ' + G.turn, 312, 16, 10, '#6a60a0', 'right', false);
+  txt('STREAK', 10, 38, 10, '#7dffff', 'left', false);
+  txt(String(G.streak), 10, 62, 24, '#ffffff');
+  if (G.mode === 1) {
+    txt('SCORE', 96, 38, 10, '#ffd23f', 'left', false);
+    txt(String(G.score), 96, 62, 24, '#ffd23f');
+    for (let i = 0; i < 3; i++) ctx.drawImage(i < G.life ? HEART : HEART_E, 250 + i * 24, 42, 21, 18);
+    txt('DROP x' + lifeMult(G.life).toFixed(1), 322, 72, 10, '#f0b030', 'right', false);
+  } else {
+    txt('BEST', 120, 38, 10, '#c0a0ff', 'left', false);
+    txt(String(hs2), 120, 62, 24, '#c0a0ff');
+  }
+
+  /* --- コイン --- */
+  const bob = (state === 'READY') ? Math.round(Math.sin(now / 400) * 1.5) * 2 : 0;
+  const cy = 168 - coin.jump + bob;
+  drawCoinShadow(180, 238, coin.jump);
+  drawCoin(180, cy, coin.angle);
+  if (state === 'READY' && Math.sin(now / 300) > 0.9) {
+    rect(150 + randInt(20), 130 + randInt(20), 4, 4, '#ffffff');
+  }
+  if (G.banner) {
+    const pulse = 1 + 0.05 * Math.sin(now / 60);
+    txt(G.banner.text, 180, 98, Math.round(28 * pulse), G.banner.c, 'center');
+  }
+  const p = (state === 'READY') ? curProb() : G.tossProb;
+  const pc = p > 50 ? '#7dff8d' : p < 50 ? '#ff7d7d' : '#ffffff';
+  txt(`WIN RATE: ${p}%`, 180, 264, 22, pc, 'center');
+  if (state === 'READY' && T.probOverride !== null) txt('固定', 290, 264, 11, '#ffd23f', 'left');
+
+  /* --- バフチップ --- */
+  const chips = chipList();
+  let cx = 10, cyy = 284;
+  font(10);
+  for (const [t, c] of chips) {
+    const w = ctx.measureText(t).width + 10;
+    if (cx + w > 350) { cx = 10; cyy += 17; if (cyy > 301) break; }
+    rect(cx, cyy - 7, w, 15, 'rgba(0,0,0,0.45)');
+    frame(cx, cyy - 7, w, 15, c, 1);
+    txt(t, cx + 5, cyy + 1, 10, c, 'left', false);
+    cx += w + 4;
+  }
+
+  /* --- ボタン --- */
+  const ready = state === 'READY';
+  if (G.mode === 1) {
+    button(16, 318, 160, 42, 'TOSS', 'green', doToss, { enabled: ready, size: 22 });
+    button(190, 318, 154, 42, 'DROP OUT', 'yellow', dropOut, { enabled: ready, size: 16, sub: `${Math.floor(G.score * lifeMult(G.life))}pt で終了` });
+  } else {
+    button(60, 318, 240, 42, 'TOSS', 'green', doToss, { enabled: ready, size: 22 });
+  }
+
+  /* --- 手札 --- */
+  txt(`HAND ${G.hand.length}/4`, 12, 378, 11, '#a098c8', 'left', false);
+  const full = G.hand.length >= 4;
+  if (full && (state === 'READY' || state === 'REWARD')) {
+    const on = Math.floor(now / 300) % 2 === 0;
+    frame(6, 466, 348, 132, on ? '#ff3b5c' : '#801828', 3);
+    const msg = '! 満杯：勝利時にランダム1枚破棄';
+    font(11);
+    const mw = ctx.measureText(msg).width + 16;
+    rect(180 - mw / 2, 604, mw, 20, on ? '#ff3b5c' : '#b02038');
+    txt(msg, 180, 614, 11, '#ffffff', 'center', false);
+  }
+  for (let i = 0; i < 4; i++) {
+    const r = slotRect(i);
+    if (i >= G.hand.length) {
+      for (let k = 0; k < r.w; k += 8) { rect(r.x + k, r.y, 4, 2, '#3a3060'); rect(r.x + k, r.y + r.h - 2, 4, 2, '#3a3060'); }
+      for (let k = 0; k < r.h; k += 8) { rect(r.x, r.y + k, 2, 4, '#3a3060'); rect(r.x + r.w - 2, r.y + k, 2, 4, '#3a3060'); }
+      continue;
+    }
+    const inst = G.hand[i];
+    const sel = (i === selected && state === 'READY');
+    const blocked = state === 'READY' ? cardBlock(inst) : null;
+    const hov = state === 'READY' && ptr.in(r.x, r.y, r.w, r.h);
+    drawCard(inst, r.x, r.y - (sel ? 14 : hov ? 4 : 0), r.w, r.h, { dim: !!blocked && !sel });
+    if (sel) frame(r.x - 3, r.y - 17, r.w + 6, r.h + 6, Math.floor(now / 200) % 2 ? '#ffffff' : '#ffd23f', 2);
+    UI.push({ x: r.x, y: r.y - 14, w: r.w, h: r.h + 14, en: true, fn() {
+      if (state !== 'READY') return;
+      selected = (selected === i) ? -1 : i; SFX.select();
+    } });
+  }
+  // ディゾルブ演出
+  dissolves.forEach(dv => {
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, 1 - dv.t / 0.6);
+    drawCard(dv.inst, dv.x, dv.y - dv.t * 30, dv.w, dv.h);
+    ctx.restore();
+    const n = Math.floor(dv.t / 0.6 * 70);
+    let seed = dv.inst.uid * 9301;
+    for (let k = 0; k < n; k++) {
+      seed = (seed * 9301 + 49297) % 233280;
+      const px = dv.x + (seed % (dv.w / 6 | 0)) * 6;
+      seed = (seed * 9301 + 49297) % 233280;
+      const py = dv.y - dv.t * 30 + (seed % (dv.h / 6 | 0)) * 6;
+      rect(px, py, 6, 6, '#140f26');
+    }
+  });
+
+  /* --- 選択カードのポップアップ --- */
+  if (state === 'READY' && selected >= 0 && G.hand[selected]) {
+    const inst = G.hand[selected];
+    const reason = cardBlock(inst);
+    const lines = infoLines(inst, 244, reason);
+    const ph = Math.max(84, 40 + lines.length * 14);
+    const py = 458 - ph;
+    drawInfoPanel(inst, 8, py, 344, ph, lines);
+    button(266, py + ph - 42, 76, 30, 'USE', 'blue', () => useCard(selected), { enabled: !reason, size: 16 });
+  }
+}
+
+function drawReward() {
+  rect(0, 0, W, 464, 'rgba(8,5,20,0.9)');
+  rect(0, 464, W, 2, '#ffd23f');
+  txt(reward.start ? 'START CARD' : 'REWARD', 180, 24, 24, '#ffd23f', 'center');
+  txt(reward.start ? 'スタート時のカードを1枚選ぼう' : `カードを選んで手札に加える (残り${reward.picks}枚)`, 180, 48, 11, '#d0c8f0', 'center', false);
+  const n = reward.offer.length;
+  const cw = 100, ch = 118, gap = 10;
+  reward.offer.forEach((c, i) => {
+    const row = i < 3 ? 0 : 1;
+    const inRow = row === 0 ? Math.min(3, n) : n - 3;
+    const idx = row === 0 ? i : i - 3;
+    const x0 = (W - (inRow * cw + (inRow - 1) * gap)) / 2;
+    const x = x0 + idx * (cw + gap), y = 62 + row * (ch + 10);
+    const sel = reward.sel === i;
+    drawCard(c, x, y - (sel ? 6 : 0), cw, ch, { big: true });
+    if (sel) frame(x - 3, y - 9, cw + 6, ch + 6, Math.floor(now / 200) % 2 ? '#ffffff' : '#ffd23f', 2);
+    UI.push({ x, y, w: cw, h: ch, en: true, fn() { reward.sel = i; SFX.select(); } });
+  });
+  const py = n > 3 ? 318 : 196;
+  if (reward.sel >= 0) {
+    const inst = reward.offer[reward.sel];
+    const lines = infoLines(inst, 320).slice(0, 4);
+    drawInfoPanel(inst, 12, py, 336, 88, lines);
+  } else {
+    rect(12, py, 336, 88, 'rgba(255,255,255,0.04)');
+    frame(12, py, 336, 88, '#3a3060', 2);
+    txt('カードをタップして詳細を確認', 180, py + 44, 12, '#8a80b0', 'center', false);
+  }
+  const by = 414;
+  if (reward.rerolls > 0) button(12, by, 100, 38, 'REROLL', 'purple', rerollReward, { size: 15 });
+  button(reward.rerolls > 0 ? 124 : 60, by, 100, 38, 'SKIP', 'grey', () => { SFX.select(); after(200, startTurn); }, { size: 15 });
+  button(reward.rerolls > 0 ? 236 : 176, by, reward.rerolls > 0 ? 112 : 124, 38, 'TAKE', 'green', takeReward, { enabled: reward.sel >= 0, size: 16 });
+}
+
+function drawGameOver() {
+  rect(0, 0, W, H, 'rgba(8,5,20,0.86)');
+  const R = G.result;
+  rect(26, 126, 308, 380, '#0a0614');
+  rect(28, 128, 304, 376, R.cleared ? '#ffd23f' : '#7a2040');
+  rect(32, 132, 296, 368, '#1d1536');
+  const blink = Math.floor(now / 300) % 2 === 0;
+  if (G.mode === 1) {
+    txt(R.cleared ? 'CLEAR!' : 'GAME OVER', 180, 170, 32, R.cleared ? '#ffd23f' : '#ff3b5c', 'center');
+    if (R.cleared) {
+      txt('DROP OUT 成功', 180, 204, 12, '#d0c8f0', 'center', false);
+      txt(`累計ポイント  ${R.raw}pt`, 180, 236, 14, '#ffffff', 'center');
+      txt(`残ライフ倍率  x${R.mult.toFixed(1)}`, 180, 260, 14, '#f0b030', 'center');
+    } else {
+      txt('ライフが尽きた…', 180, 210, 14, '#d0c8f0', 'center');
+      txt('スコア記録抹消', 180, 240, 14, '#ff7d7d', 'center');
+    }
+    txt('FINAL SCORE', 180, 296, 12, '#ffd23f', 'center', false);
+    txt(String(R.fin), 180, 326, 34, '#ffffff', 'center');
+    txt(`最大連勝  ${G.maxStreak}`, 180, 366, 13, '#7dffff', 'center');
+    txt(`HIGH SCORE  ${hs1}`, 180, 390, 13, '#ffd23f', 'center');
+  } else {
+    txt('GAME OVER', 180, 170, 32, '#ff3b5c', 'center');
+    txt('裏が出た…', 180, 210, 14, '#d0c8f0', 'center');
+    txt('連勝記録', 180, 254, 13, '#c0a0ff', 'center', false);
+    txt(String(R.fin), 180, 300, 48, '#ffffff', 'center');
+    txt(`BEST STREAK  ${hs2}`, 180, 370, 14, '#c0a0ff', 'center');
+  }
+  if (R.newRecord && blink) txt('NEW RECORD!', 180, 418, 20, '#7dffff', 'center');
+  button(46, 446, 126, 40, 'RETRY', 'green', () => { SFX.take(); newGame(G.mode); }, { size: 18 });
+  button(188, 446, 126, 40, 'TITLE', 'grey', () => { SFX.select(); state = 'TITLE'; G = null; }, { size: 18 });
+}
+
+function draw() {
+  UI.length = 0;
+  ctx.imageSmoothingEnabled = false;
+  ctx.save();
+  if (shake > 0.3) ctx.translate(Math.round(rand(-shake, shake)), Math.round(rand(-shake, shake)));
+  drawBG();
+  if (state === 'TITLE') drawTitle();
+  else {
+    drawGame();
+    if (state === 'REWARD' && reward) drawReward();
+    if (state === 'GAMEOVER') drawGameOver();
+  }
+  particles.forEach(p => rect(p.x, p.y, p.s, p.s, p.c));
+  floats.forEach(f => {
+    const k = f.t / f.life;
+    ctx.save();
+    ctx.globalAlpha = k > 0.6 ? 1 - (k - 0.6) / 0.4 : 1;
+    txt(f.text, f.x, f.y, f.sz, f.c, 'center');
+    ctx.restore();
+  });
+  ctx.restore();
+  if (flash.a > 0.01) { ctx.globalAlpha = flash.a; rect(0, 0, W, H, flash.c); ctx.globalAlpha = 1; }
+  drawMute();
+}
+
+/* =========================================================
+   更新
+   ========================================================= */
+function update(dt) {
+  if (hitstop > 0) { hitstop -= dt; return; }
+  // タイマー
+  const fired = [];
+  for (let i = timers.length - 1; i >= 0; i--) {
+    timers[i].t -= dt * 1000;
+    if (timers[i].t <= 0) fired.push(timers.splice(i, 1)[0]);
+  }
+  fired.reverse().forEach(t => t.fn());
+  // コイン
+  if (coin.spinning) {
+    coin.t += dt * 1000;
+    const k = Math.min(1, coin.t / coin.dur);
+    const e = 1 - Math.pow(1 - k, 3);
+    coin.angle = coin.start + (coin.end - coin.start) * e;
+    coin.jump = Math.round(Math.sin(Math.PI * k) * 70 / 2) * 2;
+    const half = Math.floor((coin.angle + Math.PI / 2) / Math.PI);
+    if (half !== coin.lastHalf) { coin.lastHalf = half; SFX.tick(); }
+    if (k >= 1) onLand();
+  }
+  // パーティクル
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.t += dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt; p.vx *= 0.98;
+    if (p.t > p.life) particles.splice(i, 1);
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.t += dt; f.y -= 28 * dt;
+    if (f.t > f.life) floats.splice(i, 1);
+  }
+  for (let i = dissolves.length - 1; i >= 0; i--) {
+    dissolves[i].t += dt;
+    if (dissolves[i].t > 0.6) dissolves.splice(i, 1);
+  }
+  shake *= Math.pow(0.002, dt);
+  flash.a *= Math.pow(0.0005, dt);
+}
+
+/* =========================================================
+   入力
+   ========================================================= */
+function toLocal(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+function handleClick(x, y) {
+  for (let i = UI.length - 1; i >= 0; i--) {
+    const b = UI[i];
+    if (x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h) {
+      if (!b.always && locked()) return;
+      if (b.en) b.fn(); else SFX.deny();
+      return;
+    }
+  }
+  if (state === 'READY' && !locked()) selected = -1;
+}
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  initAudio();
+  const p = toLocal(e);
+  ptr.x = p.x; ptr.y = p.y; ptr.down = true;
+  handleClick(p.x, p.y);
+});
+cv.addEventListener('pointermove', e => { const p = toLocal(e); ptr.x = p.x; ptr.y = p.y; });
+addEventListener('pointerup', () => { ptr.down = false; });
+cv.addEventListener('pointerleave', () => { ptr.x = -1; ptr.y = -1; ptr.down = false; });
+addEventListener('keydown', e => {
+  initAudio();
+  if (state === 'READY' && !locked()) {
+    if (e.code === 'Space') { e.preventDefault(); doToss(); }
+    const n = parseInt(e.key, 10);
+    if (n >= 1 && n <= 4 && G.hand[n - 1]) { selected = selected === n - 1 ? -1 : n - 1; SFX.select(); }
+    if (e.key === 'Enter' && selected >= 0) useCard(selected);
+    if (e.key === 'Escape') selected = -1;
+  }
+});
+
+/* =========================================================
+   メインループ
+   ========================================================= */
+let last = performance.now();
+function loop(ts) {
+  const dt = Math.min(0.05, (ts - last) / 1000);
+  last = ts; now = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+if (document.fonts && document.fonts.load) document.fonts.load("16px 'DotGothic16'").catch(() => {});
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
