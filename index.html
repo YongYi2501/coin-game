@@ -758,6 +758,7 @@ function newGame(mode) {
   };
   coin.face = 'H'; coin.angle = 0;
   timers.length = 0;
+  requestRunToken(G);
   if (mode === 2) {
     // Mode 2: 開始時にスタートカードを1枚選択
     T = freshTurn();
@@ -946,6 +947,27 @@ async function rankFetch(path, opt) {
     return r;
   } finally { clearTimeout(timer); }
 }
+// Edge Function を呼ぶ (スコアの登録はサーバー側の関数だけが行う)
+async function callFunction(name, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(RANKING.url.replace(/\/+$/, '') + '/functions/v1/' + name, {
+      method: 'POST', headers: rankHeaders(), body: JSON.stringify(body), signal: ctl.signal
+    });
+    let js = null;
+    try { js = await r.json(); } catch (e) {}
+    return { ok: r.ok, status: r.status, body: js || {} };
+  } finally { clearTimeout(timer); }
+}
+// ゲーム開始時に整理券をもらう (登録時にプレイ時間などを確かめるため)
+function requestRunToken(game) {
+  if (!RANK_ON) return;
+  game.runToken = null;
+  game.runTokenP = callFunction('start-run', { mode: game.mode })
+    .then(r => { if (r.ok && typeof r.body.token === 'string') game.runToken = r.body.token; return game.runToken; })
+    .catch(() => null);
+}
 async function loadRanking(mode) {
   rankView.mode = mode; rankView.rows = null; rankView.status = 'loading';
   const req = ++rankView.req;
@@ -969,6 +991,14 @@ function openRanking(mode) {
 // 制御文字を除き、前後の空白を取り、12文字まで
 function cleanName(v) { return Array.from(String(v || '').replace(/[\u0000-\u001f\u007f]/g, '').trim()).slice(0, 12).join(''); }
 const rankEligible = () => RANK_ON && G && G.result && G.result.fin > 0;
+const SUBMIT_ERRORS = {
+  too_fast: 'プレイ時間が短すぎるため登録できません',
+  already_used: 'この記録はすでに登録済みです',
+  expired: '時間が経ちすぎたため登録できません',
+  bad_name: '名前を入力してください',
+  bad_token: '開始時の記録がないため登録できません',
+  bad_value: 'スコアの値が正しくありません'
+};
 async function submitScore() {
   if (!rankEligible() || rankSubmit.state === 'sending' || rankSubmit.state === 'done') return;
   initAudio();
@@ -976,16 +1006,24 @@ async function submitScore() {
   if (!name) { rankSubmit.msg = '名前を入力してください'; SFX.deny(); return; }
   LS.set('ctr_name', name);
   const R = G.result;
-  const body = { mode: G.mode, name, score: R.fin, streak: G.mode === 1 ? G.maxStreak : R.fin };
   rankSubmit.state = 'sending'; rankSubmit.msg = '';
   try {
-    const r = await rankFetch('scores', { method: 'POST', headers: rankHeaders({ Prefer: 'return=representation' }), body: JSON.stringify(body) });
-    const js = await r.json();
-    rankView.myId = Array.isArray(js) && js[0] ? js[0].id : null;
-    // 順位 = 自分より高いスコアの件数 + 1
-    const c = await rankFetch(`scores?select=id&mode=eq.${G.mode}&score=gt.${body.score}&limit=1`, { headers: rankHeaders({ Prefer: 'count=exact' }) });
-    const n = parseInt((c.headers.get('content-range') || '').split('/')[1], 10);
-    rankSubmit.rank = isNaN(n) ? null : n + 1;
+    const token = G.runToken || (G.runTokenP ? await G.runTokenP : null);
+    if (!token) {
+      rankSubmit.state = 'error';
+      rankSubmit.msg = 'ゲーム開始時にサーバーへ接続できなかったため登録できません';
+      SFX.deny();
+      return;
+    }
+    const r = await callFunction('submit-score', { token, name, score: R.fin, streak: G.mode === 1 ? G.maxStreak : R.fin });
+    if (!r.ok) {
+      rankSubmit.state = r.body.error === 'already_used' ? 'done' : 'error';
+      rankSubmit.msg = SUBMIT_ERRORS[r.body.error] || '登録できませんでした。もう一度お試しください';
+      SFX.deny();
+      return;
+    }
+    rankView.myId = r.body.id ?? null;
+    rankSubmit.rank = typeof r.body.rank === 'number' ? r.body.rank : null;
     rankSubmit.state = 'done';
     SFX.take();
   } catch (e) {
