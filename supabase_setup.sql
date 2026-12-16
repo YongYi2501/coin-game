@@ -44,5 +44,10 @@ create table if not exists public.used_runs (
 alter table public.used_runs enable row level security;
 revoke all on public.used_runs from anon, authenticated;
 
+-- Edge Function (service_role) だけが書き込めるようにする
+grant select, insert on public.scores to service_role;
+grant usage, select on all sequences in schema public to service_role;
+grant select, insert on public.used_runs to service_role;
+
 -- 不正な記録を隠すとき:  update public.scores set hidden = true where id = <番号>;
 -- 消すとき:              delete from public.scores where id = <番号>;
